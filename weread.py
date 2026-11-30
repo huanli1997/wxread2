@@ -134,7 +134,11 @@ class WereadClient:
     def renew(self) -> bool:
         """调续期接口，换取新的 wr_skey（可能同时轮换 wr_rt）。
 
-        只有服务端明确成功且确实拿到了新 wr_skey 才落盘——失败的响应不能覆盖现有凭证。
+        判定成功只看服务端返回：succ=1 且没有鉴权错误码。
+        注意「拿到新 wr_skey」是可选的——当前 wr_skey 还没过期时，
+        服务端会直接返回 succ=1 而不轮换，这同样是续期成功，
+        不能当成失败（原实现会因此误报，导致 keepalive 白跑）。
+        只有明确失败时才不落盘，避免覆盖现有凭证。
         """
         before = self.cookie_dict()
         old_skey = before.get("wr_skey")
@@ -151,24 +155,34 @@ class WereadClient:
                 logger.warning("续期请求异常（payload=%s）：%s", payload, exc)
                 continue
 
-            body_ok = True
             try:
                 body = resp.json()
-                body_ok = int(body.get("succ", 0)) == 1
             except ValueError:
                 body = {}
 
+            succ, err = body.get("succ"), body.get("errCode")
+            succ_ok = str(succ) == "1"
+            try:
+                err_int = int(err) if err is not None else None
+            except (TypeError, ValueError):
+                err_int = None
+
             current = self._sync_cookies()
             new_skey = current.get("wr_skey")
-            if resp.status_code == 200 and body_ok and new_skey and new_skey != old_skey:
-                logger.info("续期成功，wr_skey 已更新")
+
+            # succ=1 且不是鉴权错误，就算成功；wr_skey 轮换了更好
+            if resp.status_code == 200 and succ_ok and err_int not in AUTH_ERROR_CODES:
+                if new_skey and new_skey != old_skey:
+                    logger.info("续期成功，wr_skey 已更新")
+                else:
+                    logger.info("续期成功，服务端未轮换 wr_skey（当前凭证仍有效）")
                 return True
 
             logger.warning(
                 "续期未生效：HTTP %s，succ=%s，errCode=%s",
                 resp.status_code,
-                body.get("succ"),
-                body.get("errCode"),
+                succ,
+                err,
             )
 
         return False
