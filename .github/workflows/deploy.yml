@@ -20,6 +20,8 @@ jobs:
   deploy:
     runs-on: ubuntu-22.04
     environment: AutoRead  # 指定环境
+    permissions:
+      contents: write   # 需要把续期后的 cookie 提交到 state 分支
 
     steps:
 
@@ -51,9 +53,10 @@ jobs:
         TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         SERVERCHAN_SPT:  ${{ secrets.SERVERCHAN_SPT }}
         READ_NUM: ${{ vars.READ_NUM }}  # 使用 Repository Variables
-        # 登录态持久化：写回私有 Gist，避免每半个月重新抓包
-        GH_GIST_ID: ${{ secrets.GH_GIST_ID }}
-        GH_GIST_TOKEN: ${{ secrets.GH_GIST_TOKEN }}
+        # 登录态持久化：用 workflow 自带的 token 提交到 state 分支
+        # GH_STATE_TOKEN 可选，不填就用下面的内置 token
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        STATE_BRANCH: state
 
       run: |
         python main.py

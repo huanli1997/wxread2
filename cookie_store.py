@@ -14,10 +14,12 @@
 """
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
 import tempfile
+import time
 from typing import Dict, Optional
 
 import requests
@@ -81,7 +83,7 @@ class FileCookieStore(CookieStore):
         directory = os.path.dirname(os.path.abspath(self.path))
         try:
             os.makedirs(directory, exist_ok=True)
-            payload = {"cookies": cookies, "updated_at": int(__import__("time").time())}
+            payload = {"cookies": cookies, "updated_at": int(time.time())}
             # 先写临时文件再原子替换，避免进程被 kill 时留下半个 JSON
             fd, tmp_path = tempfile.mkstemp(dir=directory, prefix=".cookies-", suffix=".tmp")
             with os.fdopen(fd, "w", encoding="utf-8") as fp:
@@ -143,18 +145,148 @@ class GistCookieStore(CookieStore):
             logger.error("写回 Gist 失败：%s", exc)
 
 
+class RepoBranchCookieStore(CookieStore):
+    """把登录态提交到仓库的一个独立分支（默认 state）。
+
+    给 GitHub Actions 用：workflow 自带的 GITHUB_TOKEN 就能读写自己的仓库，
+    不需要额外 PAT，也不需要 Gist。前提是仓库为 private，否则 cookie 会公开可见。
+
+    分支不存在时会自动从默认分支拉一个出来，主分支保持干净。
+    """
+
+    name = "branch"
+
+    def __init__(self, repo: str = "", token: str = "", branch: str = "", path: str = "cookies.json"):
+        self.repo = repo or os.getenv("GITHUB_REPOSITORY", "")
+        # GH_STATE_TOKEN 可覆盖，默认用 workflow 自带的 GITHUB_TOKEN
+        self.token = token or os.getenv("GH_STATE_TOKEN") or os.getenv("GITHUB_TOKEN", "")
+        self.branch = branch or os.getenv("STATE_BRANCH", "state")
+        self.path = path
+        self.api = "https://api.github.com"
+        self.headers = {
+            "Authorization": f"Bearer {self.token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+
+    def _file_url(self) -> str:
+        return f"{self.api}/repos/{self.repo}/contents/{self.path}"
+
+    def _default_branch(self) -> str:
+        resp = requests.get(f"{self.api}/repos/{self.repo}", headers=self.headers, timeout=15)
+        resp.raise_for_status()
+        return resp.json()["default_branch"]
+
+    def _ensure_branch(self) -> bool:
+        ref_url = f"{self.api}/repos/{self.repo}/git/ref/heads/{self.branch}"
+        resp = requests.get(ref_url, headers=self.headers, timeout=15)
+        if resp.status_code == 200:
+            return True
+        if resp.status_code not in (404, 409):
+            logger.error("检查状态分支失败：HTTP %s %s", resp.status_code, resp.text[:150])
+            return False
+
+        base = self._default_branch()
+        base_resp = requests.get(
+            f"{self.api}/repos/{self.repo}/git/ref/heads/{base}", headers=self.headers, timeout=15
+        )
+        base_resp.raise_for_status()
+        sha = base_resp.json()["object"]["sha"]
+
+        created = requests.post(
+            f"{self.api}/repos/{self.repo}/git/refs",
+            headers=self.headers,
+            json={"ref": f"refs/heads/{self.branch}", "sha": sha},
+            timeout=15,
+        )
+        if created.status_code == 201:
+            logger.info("已从 %s 创建状态分支 %s", base, self.branch)
+            return True
+        # 并发场景下别人先建好了也算成功
+        if created.status_code == 422:
+            return True
+        logger.error("创建状态分支失败：HTTP %s %s", created.status_code, created.text[:150])
+        return False
+
+    def load(self) -> Dict[str, str]:
+        if not self.repo or not self.token:
+            logger.warning("缺少 GITHUB_REPOSITORY / GITHUB_TOKEN，无法从状态分支读取")
+            return {}
+        try:
+            resp = requests.get(
+                self._file_url(),
+                headers=self.headers,
+                params={"ref": self.branch},
+                timeout=15,
+            )
+            if resp.status_code == 404:
+                logger.info("状态分支 %s 还没有 cookies.json，本次用环境变量初始化", self.branch)
+                return {}
+            resp.raise_for_status()
+            raw = base64.b64decode(resp.json()["content"]).decode("utf-8")
+            cookies = json.loads(raw).get("cookies") or {}
+            logger.info("已从 %s 分支载入 %d 个 cookie", self.branch, len(cookies))
+            return {str(k): str(v) for k, v in cookies.items()}
+        except (requests.RequestException, ValueError, KeyError) as exc:
+            logger.warning("从状态分支读取 cookie 失败，忽略：%s", exc)
+            return {}
+
+    def save(self, cookies: Dict[str, str]) -> None:
+        if not self.repo or not self.token:
+            logger.error("缺少 GITHUB_REPOSITORY / GITHUB_TOKEN，cookie 无法落盘")
+            return
+        if not self._ensure_branch():
+            return
+
+        sha = None
+        try:
+            head = requests.get(
+                self._file_url(), headers=self.headers, params={"ref": self.branch}, timeout=15
+            )
+            if head.status_code == 200:
+                sha = head.json().get("sha")
+        except requests.RequestException as exc:
+            logger.warning("读取 cookies.json 版本失败，按新建处理：%s", exc)
+
+        body = {
+            "message": f"chore: 更新登录态 {time.strftime('%Y-%m-%d %H:%M')}",
+            "content": base64.b64encode(
+                json.dumps({"cookies": cookies}, ensure_ascii=False).encode("utf-8")
+            ).decode("ascii"),
+            "branch": self.branch,
+        }
+        if sha:
+            body["sha"] = sha
+
+        try:
+            resp = requests.put(self._file_url(), headers=self.headers, json=body, timeout=20)
+            if resp.status_code in (200, 201):
+                logger.info("cookie 已提交到 %s 分支（%d 个）", self.branch, len(cookies))
+            else:
+                logger.error("提交到状态分支失败：HTTP %s %s", resp.status_code, resp.text[:150])
+        except requests.RequestException as exc:
+            logger.error("提交到状态分支失败：%s", exc)
+
+
 def build_store() -> CookieStore:
     """按环境变量选择后端。
 
-    COOKIE_STORE = file | gist | none
-    未显式指定时：配了 GH_GIST_ID 就走 gist，否则走本地文件。
+    COOKIE_STORE = branch | file | gist | none
+    未显式指定时：GitHub Actions 里走 branch，配了 GH_GIST_ID 走 gist，否则本地文件。
     """
     backend = (os.getenv("COOKIE_STORE") or "").strip().lower()
     if not backend:
-        backend = "gist" if os.getenv("GH_GIST_ID") else "file"
+        if os.getenv("GITHUB_ACTIONS") == "true":
+            backend = "branch"
+        elif os.getenv("GH_GIST_ID"):
+            backend = "gist"
+        else:
+            backend = "file"
 
     if backend == "none":
         return NullCookieStore()
+    if backend == "branch":
+        return RepoBranchCookieStore()
     if backend == "gist":
         gist_id = os.getenv("GH_GIST_ID", "")
         token = os.getenv("GH_GIST_TOKEN", "")

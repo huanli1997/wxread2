@@ -14,6 +14,8 @@ jobs:
   keepalive:
     runs-on: ubuntu-latest
     environment: AutoRead
+    permissions:
+      contents: write   # 需要把续期后的 cookie 提交到 state 分支
     steps:
       - uses: actions/checkout@v4
 
@@ -33,7 +35,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SERVERCHAN_SPT: ${{ secrets.SERVERCHAN_SPT }}
-          # 登录态存到私有 Gist（需要 gist 权限的 PAT），runner 是干净环境，本地磁盘留不住
-          GH_GIST_ID: ${{ secrets.GH_GIST_ID }}
-          GH_GIST_TOKEN: ${{ secrets.GH_GIST_TOKEN }}
+          # 登录态提交到 state 分支（仓库需为 private，用 workflow 自带的 token 即可）
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          STATE_BRANCH: state
         run: python keepalive.py
