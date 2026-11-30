@@ -118,7 +118,14 @@ def main() -> int:
     logger.info("阅读脚本已完成，共 %s 分钟。", minutes)
 
     if PUSH_METHOD not in (None, ""):
-        push(f"微信读书自动阅读完成。\n阅读时长：{minutes} 分钟。", PUSH_METHOD, is_success=True)
+        stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() + 8 * 3600))
+        message = (
+            f"**微信读书自动阅读完成**\n\n"
+            f"- 阅读时长：{minutes} 分钟\n"
+            f"- 上报次数：{index - 1} 次\n"
+            f"- 完成时间：{stamp}（北京时间）"
+        )
+        push(message, PUSH_METHOD, is_success=True)
     else:
         logger.info("未配置推送渠道，跳过推送。")
     return 0
