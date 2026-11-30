@@ -43,23 +43,43 @@ v2 的改动：
 
 #### 方式一：GitHub Actions
 
-> 前提：**仓库必须是 private**。登录态会提交到 `state` 分支，公开仓库等于把 cookie 摊在阳光下。
+runner 每次都是干净环境，磁盘留不住东西，所以登录态必须存到外部。选哪种取决于仓库可见性：
+
+| 仓库 | 存储方式 | 需要的额外东西 |
+| --- | --- | --- |
+| **公开** | 私有 Gist | 一个带 `gist` 权限的 PAT |
+| **私有** | 仓库的 `state` 分支 | 无，用 workflow 自带的 `GITHUB_TOKEN` |
+
+公开仓库不要用 `state` 分支——那等于把 cookie 贴在首页。`RepoBranchCookieStore` 也会主动拒绝在公开仓库写入。
+
+下面按**公开仓库 + Gist** 说明（私有仓库把 `GH_GIST_ID` / `GH_GIST_TOKEN` 留空即可自动走分支）。
 
 1. 首次需要在 **Actions** 页面启用 workflow（fork 来的仓库定时任务默认不启用）。
-2. **Settings → Secrets and variables → Actions**，添加：
+2. 建一个 **secret Gist**：<https://gist.github.com/> → 文件名 `wxread_cookies.json`，内容 `{"cookies": {}}` → **Create secret gist** → URL 末尾那串 32 位十六进制就是 `GH_GIST_ID`。
+3. 生成一个**只勾 `gist`** 的 PAT：<https://github.com/settings/tokens/new?scopes=gist&description=wxread2-gist>
+4. **Settings → Secrets and variables → Actions**，添加：
 
 | Name | 必填 | 说明 |
 | --- | --- | --- |
 | `WXREAD_CURL_BASH` | ✅ | 抓包得到的完整 curl 命令 |
+| `GH_GIST_ID` | 公开仓库必填 | 私有 Gist 的 id，存放登录态 |
+| `GH_GIST_TOKEN` | 公开仓库必填 | 带 `gist` 权限的 PAT |
 | `PUSH_METHOD` | | `pushplus` / `wxpusher` / `telegram` / `serverchan` |
 | `PUSHPLUS_TOKEN` | | `PUSH_METHOD=pushplus` 时必填 |
 | `WXPUSHER_SPT` | | `PUSH_METHOD=wxpusher` 时必填 |
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | | `PUSH_METHOD=telegram` 时必填 |
 | `SERVERCHAN_SPT` | | `PUSH_METHOD=serverchan` 时必填 |
 
-3. 在 **Variables** 里加 `READ_NUM`（阅读次数，每次 30 秒，默认 40 即 20 分钟）。
+5. 在 **Variables** 里加 `READ_NUM`（阅读次数，每次 30 秒，默认 40 即 20 分钟）。
 
-就这样，不需要额外建 Gist、不需要额外 PAT。workflow 里已经声明了 `permissions: contents: write`，脚本用自带的 `GITHUB_TOKEN` 把 cookie 提交到 `state` 分支——runner 每次是干净环境，读写的都是这个分支，主分支不产生任何提交。
+第 2、3、4 步可以脚本完成：
+
+```bash
+pip install requests pynacl
+python scripts/setup_actions_secrets.py
+```
+
+它会自动识别仓库、复用系统凭据管理器里的 token、创建 Gist，并把两条 secret 加密写入。只有 PAT 本身得你手动生成（GitHub 没有创建 PAT 的 API）。
 
 `deploy.yml` 每天跑阅读，`keepalive.yml` 每 6 小时续期一次。
 
@@ -109,11 +129,11 @@ python main.py                  # 再跑阅读
 | `READ_NUM` | `40` | 阅读次数，每次 30 秒 |
 | `CRON_SCHEDULE` | `0 1 * * *` | 阅读任务 cron |
 | `KEEPALIVE_HOURS` | `6` | 续期间隔，别超过 12 |
-| `COOKIE_STORE` | 自动 | `branch` / `file` / `gist` / `none`；不填时 Actions 里走 branch，配了 `GH_GIST_ID` 走 gist，否则 file |
+| `COOKIE_STORE` | 自动 | `gist` / `branch` / `file` / `none`；不填时按 `GH_GIST_ID` → Actions 里的 `branch` → `file` 依次判断 |
 | `COOKIE_FILE` | `./data/cookies.json` | `file` 后端的落盘路径 |
 | `STATE_BRANCH` | `state` | `branch` 后端用的分支名 |
 | `GH_STATE_TOKEN` | 无 | 覆盖 `branch` 后端用的 token，默认用 workflow 自带的 `GITHUB_TOKEN` |
-| `GH_GIST_ID` / `GH_GIST_TOKEN` | 无 | 仅 `gist` 后端需要，一般用不上 |
+| `GH_GIST_ID` / `GH_GIST_TOKEN` | 无 | `gist` 后端的参数，公开仓库必填 |
 | `LOG_LEVEL` | `INFO` | 调成 `DEBUG` 可看完整请求体 |
 | `PUSH_METHOD` | 空 | 不填则不推送 |
 

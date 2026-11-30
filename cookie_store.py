@@ -162,6 +162,7 @@ class RepoBranchCookieStore(CookieStore):
         self.token = token or os.getenv("GH_STATE_TOKEN") or os.getenv("GITHUB_TOKEN", "")
         self.branch = branch or os.getenv("STATE_BRANCH", "state")
         self.path = path
+        self._private: Optional[bool] = None
         self.api = "https://api.github.com"
         self.headers = {
             "Authorization": f"Bearer {self.token}",
@@ -176,6 +177,20 @@ class RepoBranchCookieStore(CookieStore):
         resp = requests.get(f"{self.api}/repos/{self.repo}", headers=self.headers, timeout=15)
         resp.raise_for_status()
         return resp.json()["default_branch"]
+
+    def _is_private(self) -> bool:
+        """公开仓库绝不能把 cookie 写进分支，否则等于把登录凭证公开。"""
+        if self._private is None:
+            try:
+                resp = requests.get(
+                    f"{self.api}/repos/{self.repo}", headers=self.headers, timeout=15
+                )
+                resp.raise_for_status()
+                self._private = bool(resp.json().get("private"))
+            except requests.RequestException as exc:
+                logger.warning("查询仓库可见性失败，按私有处理：%s", exc)
+                self._private = True
+        return self._private
 
     def _ensure_branch(self) -> bool:
         ref_url = f"{self.api}/repos/{self.repo}/git/ref/heads/{self.branch}"
@@ -235,6 +250,13 @@ class RepoBranchCookieStore(CookieStore):
         if not self.repo or not self.token:
             logger.error("缺少 GITHUB_REPOSITORY / GITHUB_TOKEN，cookie 无法落盘")
             return
+        if not self._is_private():
+            logger.error(
+                "仓库是公开的，已拒绝把登录态写进 %s 分支——那会公开泄露 cookie。"
+                "请配置 GH_GIST_ID / GH_GIST_TOKEN，或把仓库设为 private。",
+                self.branch,
+            )
+            return
         if not self._ensure_branch():
             return
 
@@ -271,15 +293,18 @@ class RepoBranchCookieStore(CookieStore):
 def build_store() -> CookieStore:
     """按环境变量选择后端。
 
-    COOKIE_STORE = branch | file | gist | none
-    未显式指定时：GitHub Actions 里走 branch，配了 GH_GIST_ID 走 gist，否则本地文件。
+    COOKIE_STORE = gist | branch | file | none
+    未显式指定时的优先级：
+      1. 配了 GH_GIST_ID      -> gist（公开仓库只能走这个，或 file）
+      2. 在 Actions 环境里    -> branch（仅限私有仓库）
+      3. 其它                 -> file
     """
     backend = (os.getenv("COOKIE_STORE") or "").strip().lower()
     if not backend:
-        if os.getenv("GITHUB_ACTIONS") == "true":
-            backend = "branch"
-        elif os.getenv("GH_GIST_ID"):
+        if os.getenv("GH_GIST_ID"):
             backend = "gist"
+        elif os.getenv("GITHUB_ACTIONS") == "true":
+            backend = "branch"
         else:
             backend = "file"
 

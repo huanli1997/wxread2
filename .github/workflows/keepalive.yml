@@ -35,7 +35,10 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SERVERCHAN_SPT: ${{ secrets.SERVERCHAN_SPT }}
-          # 登录态提交到 state 分支（仓库需为 private，用 workflow 自带的 token 即可）
+          # 登录态持久化：配了 GH_GIST_ID 就走私有 Gist（公开仓库必须用这个）
+          GH_GIST_ID: ${{ secrets.GH_GIST_ID }}
+          GH_GIST_TOKEN: ${{ secrets.GH_GIST_TOKEN }}
+          # 私有仓库的替代方案：提交到 state 分支，用内置 token 即可
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           STATE_BRANCH: state
         run: python keepalive.py
