@@ -63,6 +63,21 @@ v2 的改动：
 
 Actions runner 每次都是干净环境，磁盘留不住东西，所以登录态必须存到 Gist。`deploy.yml` 每天跑阅读，`keepalive.yml` 每 6 小时续期一次。
 
+**Gist 与两条 secret 可以脚本自动配置**，不用手点：
+
+```bash
+pip install requests pynacl
+python scripts/setup_actions_secrets.py
+```
+
+脚本会自动识别仓库、复用系统凭据管理器里的 token、创建 secret gist，并把 `GH_GIST_ID` / `GH_GIST_TOKEN` 加密写入。
+
+唯一的例外是 token 本身：GitHub 没有创建 PAT 的接口，需要你手动生成一次（只勾 `gist`）：
+
+<https://github.com/settings/tokens/new?scopes=gist&description=wxread2-gist>
+
+另外 `WXREAD_CURL_BASH` 必须是你的真实抓包结果，脚本不会代填。
+
 #### 方式二：Docker / 服务器（推荐，最稳）
 
 ```yaml
