@@ -70,7 +70,9 @@ runner 每次都是干净环境，磁盘留不住东西，所以登录态必须�
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | | `PUSH_METHOD=telegram` 时必填 |
 | `SERVERCHAN_SPT` | | `PUSH_METHOD=serverchan` 时必填；Server酱³（`sctp***`，推 App）和 Turbo（`SCT***`，推微信）都支持，自动识别 |
 
-5. 在 **Variables** 里加 `READ_NUM`（阅读次数，每次 30 秒；**120 = 60 分钟**，40 = 20 分钟）。
+5. 在 **Variables** 里加 `READ_NUM`（阅读次数，每次 30 秒）。支持单值和区间：
+   - `120` = 固定 60 分钟
+   - `120-160` = **每次运行在 120~160 之间随机**，即每天 60~80 分钟（推荐，避免每天时长完全一致）
 
 第 2、3、4 步可以脚本完成：
 
@@ -95,7 +97,7 @@ services:
       - ./data:/app/data        # 登录态存在这里，务必持久化
     environment:
       TZ: "Asia/Shanghai"
-      READ_NUM: 120
+      READ_NUM: 120-160        # 每天随机 60~80 分钟
       WXREAD_CURL_BASH: |
         curl 'https://weread.qq.com/web/book/read' \
         -H 'accept: application/json, text/plain, */*' \
@@ -126,7 +128,7 @@ python main.py                  # 再跑阅读
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
 | `WXREAD_CURL_BASH` | 无 | 抓包的 curl，**仅首次作为种子**，之后以持久化的 cookie 为准 |
-| `READ_NUM` | `40` | 阅读次数，每次 30 秒；120 ≈ 60 分钟 |
+| `READ_NUM` | `40` | 阅读次数，每次 30 秒。`120` ≈ 60 分钟；`120-160` = 每次随机 60~80 分钟 |
 | `CRON_SCHEDULE` | `0 1 * * *` | 阅读任务 cron |
 | `KEEPALIVE_HOURS` | `6` | 续期间隔，别超过 12 |
 | `COOKIE_STORE` | 自动 | `gist` / `branch` / `file` / `none`；不填时按 `GH_GIST_ID` → Actions 里的 `branch` → `file` 依次判断 |

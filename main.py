@@ -56,7 +56,7 @@ def main() -> int:
     else:
         logger.warning("启动续期未成功，尝试直接用现有 cookie 阅读")
 
-    logger.info("一共需要阅读 %d 次。", READ_NUM)
+    logger.info("本次计划阅读 %d 次（约 %.1f 分钟）。", READ_NUM, READ_NUM * 0.5)
     index = 1
     last_time = int(time.time()) - REQUEST_INTERVAL
     sync_attempts = 0

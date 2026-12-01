@@ -1,14 +1,49 @@
 # config.py 自定义配置,包括阅读次数、推送token的填写
 import os
+import random
 import re
+import sys
 
 """
 可修改区域
 默认使用本地值如果不存在从环境变量中获取值
 """
 
-# 阅读次数 默认40次/20分钟
-READ_NUM = int(os.getenv('READ_NUM') or 40)
+
+def parse_read_num(raw, default=40):
+    """解析阅读次数，支持单值与区间两种写法。
+
+    '120'       -> 120（固定 60 分钟）
+    '120-160'   -> 每次运行在 120~160 之间随机取一个（60~80 分钟）
+    '120~160'   -> 同上，兼容中文输入法打出的波浪号
+
+    每天随机时长是为了避免"每天刚好卡在同一秒下播"这种机器人特征。
+    区间在进程启动时定一次，整个运行过程不再变化。
+    """
+    raw = (raw or '').strip()
+    if not raw:
+        return default
+    raw = raw.replace('~', '-').replace('—', '-').replace('－', '-')
+    if '-' in raw:
+        lo, hi = raw.split('-', 1)
+        try:
+            lo, hi = int(lo), int(hi)
+        except ValueError:
+            print(f'[config] READ_NUM={raw!r} 无法解析，回退为 {default}', file=sys.stderr)
+            return default
+        if lo > hi:
+            lo, hi = hi, lo
+        # 至少 1 次，避免填成 0 导致脚本空跑
+        return random.randint(max(lo, 1), max(hi, 1))
+    try:
+        return int(raw)
+    except ValueError:
+        print(f'[config] READ_NUM={raw!r} 无法解析，回退为 {default}', file=sys.stderr)
+        return default
+
+
+# 阅读次数，默认 40 次 / 20 分钟；支持区间写法，如 120-160 表示每天随机 60~80 分钟
+READ_NUM = parse_read_num(os.getenv('READ_NUM'))
 # 需要推送时可选，可选 pushplus、wxpusher、telegram、serverchan
 PUSH_METHOD = os.getenv('PUSH_METHOD', '')
 # pushplus推送时需填
