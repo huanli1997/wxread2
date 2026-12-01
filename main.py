@@ -1,5 +1,6 @@
 # main.py 主逻辑：拼接字段、按 30 秒节奏上报阅读时长
 import logging
+import os
 import random
 import time
 
@@ -7,6 +8,7 @@ from config import READ_NUM, PUSH_METHOD, book, chapter, cookies, data, headers
 from cookie_store import build_store
 from log_utils import setup_logging
 from push import push
+from state_store import build_state_store
 from weread import AUTH_ERROR_CODES, WereadClient, sign_sg
 
 REQUEST_INTERVAL = 30          # 服务端按 30 秒一段计时
@@ -15,9 +17,23 @@ SYNCKEY_REPAIR_LIMIT = 3
 SYNCKEY_REPAIR_DELAY = 5
 MAX_AUTH_RETRY = 3             # 鉴权失败最多重试几轮，防止死循环
 MAX_RT = 60                    # 单次上报的时长上限，避免异常间隔被判定为刷时长
+# deploy.yml 有两条 cron 槽位互为兜底，靠这个开关防止同一天读两遍
+SKIP_IF_DONE = (os.getenv("SKIP_IF_DONE") or "1").strip().lower() not in ("0", "false", "no")
 
 refresh_print = setup_logging()
 logger = logging.getLogger(__name__)
+
+
+def beijing_now(fmt: str = "%Y-%m-%d %H:%M") -> str:
+    """北京时间。用 gmtime + 8 小时，而不是 localtime——
+    后者在本地已处于 UTC+8 的机器上会被二次偏移，得到错误时刻。
+    """
+    return time.strftime(fmt, time.gmtime(time.time() + 8 * 3600))
+
+
+def beijing_date() -> str:
+    """按北京时间取日期。GitHub runner 是 UTC，直接用 date 会错开 8 小时。"""
+    return beijing_now("%Y-%m-%d")
 
 
 def build_payload(base: dict, last_time: int) -> dict:
@@ -42,7 +58,26 @@ def fatal(message: str) -> None:
 
 
 def main() -> int:
-    client = WereadClient(headers=headers, cookies=cookies, store=build_store())
+    cookie_backend = build_store()
+    state = build_state_store(cookie_backend)
+    today = beijing_date()
+
+    # 第一条 cron 丢了还有第二条，但两条都跑成时会读两遍。
+    # 所以进正文之前先看状态：今天已经完成过就直接退出（不推送，避免重复打扰）。
+    if SKIP_IF_DONE:
+        prev = state.load()
+        if prev.get("date") == today and prev.get("status") == "ok":
+            logger.info(
+                "今天（%s）已经读过 %s 分钟，本次跳过。"
+                "（如确需重跑，设 SKIP_IF_DONE=0）",
+                today,
+                prev.get("minutes", "?"),
+            )
+            return 0
+        if prev.get("date"):
+            logger.info("运行状态：上次完成于 %s，今天（%s）还没读过", prev["date"], today)
+
+    client = WereadClient(headers=headers, cookies=cookies, store=cookie_backend)
 
     if not client.has("wr_rt"):
         logger.warning(
@@ -115,10 +150,22 @@ def main() -> int:
         time.sleep(REQUEST_INTERVAL + random.uniform(0, INTERVAL_JITTER))
 
     minutes = (index - 1) * 0.5
+    stamp = beijing_now()
     logger.info("阅读脚本已完成，共 %s 分钟。", minutes)
 
+    # 先记「今天已完成」再推送：推送失败不该导致第二条 cron 又补读一遍。
+    # 用完成时刻的日期，跨零点结束时算到新的一天。
+    state.save(
+        {
+            "date": beijing_date(),
+            "status": "ok",
+            "minutes": str(minutes),
+            "read_num": str(index - 1),
+            "finished_at": stamp,
+        }
+    )
+
     if PUSH_METHOD not in (None, ""):
-        stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(time.time() + 8 * 3600))
         message = (
             f"**微信读书自动阅读完成**\n\n"
             f"- 阅读时长：{minutes} 分钟\n"

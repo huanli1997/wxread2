@@ -60,8 +60,9 @@ class FileCookieStore(CookieStore):
 
     name = "file"
 
-    def __init__(self, path: str = DEFAULT_FILE):
+    def __init__(self, path: str = DEFAULT_FILE, label: str = "cookie"):
         self.path = path
+        self.label = label  # 用于日志区隔：同一个类也拿来存运行状态
 
     def load(self) -> Dict[str, str]:
         if not os.path.exists(self.path):
@@ -72,7 +73,7 @@ class FileCookieStore(CookieStore):
             cookies = payload.get("cookies") or payload
             if not isinstance(cookies, dict):
                 raise ValueError("cookies 字段不是对象")
-            logger.info("已从 %s 载入 %d 个 cookie", self.path, len(cookies))
+            logger.info("已从 %s 载入 %d 个 %s", self.path, len(cookies), self.label)
             return {str(k): str(v) for k, v in cookies.items()}
         except (OSError, ValueError) as exc:
             # 文件损坏不该让整次任务失败，退回环境变量里的种子 cookie
@@ -90,7 +91,7 @@ class FileCookieStore(CookieStore):
                 json.dump(payload, fp, ensure_ascii=False)
             os.chmod(tmp_path, 0o600)
             os.replace(tmp_path, self.path)
-            logger.info("cookie 已写入 %s（%d 个）", self.path, len(cookies))
+            logger.info("%s 已写入 %s（%d 个）", self.label, self.path, len(cookies))
         except OSError as exc:
             logger.error("写入 %s 失败：%s", self.path, exc)
 
@@ -103,10 +104,17 @@ class GistCookieStore(CookieStore):
 
     name = "gist"
 
-    def __init__(self, gist_id: str, token: str, filename: str = "wxread_cookies.json"):
+    def __init__(
+        self,
+        gist_id: str,
+        token: str,
+        filename: str = "wxread_cookies.json",
+        label: str = "cookie",
+    ):
         self.gist_id = gist_id
         self.token = token
         self.filename = filename
+        self.label = label  # 同一个 Gist 里还可以放运行状态，靠 label 区分日志
         self.api = f"https://api.github.com/gists/{gist_id}"
         self.headers = {
             "Authorization": f"Bearer {token}",
@@ -123,7 +131,7 @@ class GistCookieStore(CookieStore):
                 logger.info("Gist 中还没有 %s，本次用环境变量初始化", self.filename)
                 return {}
             cookies = json.loads(content).get("cookies") or {}
-            logger.info("已从 Gist 载入 %d 个 cookie", len(cookies))
+            logger.info("已从 Gist 载入 %d 个 %s", len(cookies), self.label)
             return {str(k): str(v) for k, v in cookies.items()}
         except (requests.RequestException, ValueError) as exc:
             logger.warning("从 Gist 读取 cookie 失败，忽略：%s", exc)
@@ -140,7 +148,7 @@ class GistCookieStore(CookieStore):
         try:
             resp = requests.patch(self.api, headers=self.headers, json=body, timeout=15)
             resp.raise_for_status()
-            logger.info("cookie 已写回 Gist（%d 个）", len(cookies))
+            logger.info("%s 已写回 Gist（%d 个）", self.label, len(cookies))
         except requests.RequestException as exc:
             logger.error("写回 Gist 失败：%s", exc)
 
@@ -156,12 +164,20 @@ class RepoBranchCookieStore(CookieStore):
 
     name = "branch"
 
-    def __init__(self, repo: str = "", token: str = "", branch: str = "", path: str = "cookies.json"):
+    def __init__(
+        self,
+        repo: str = "",
+        token: str = "",
+        branch: str = "",
+        path: str = "cookies.json",
+        label: str = "cookie",
+    ):
         self.repo = repo or os.getenv("GITHUB_REPOSITORY", "")
         # GH_STATE_TOKEN 可覆盖，默认用 workflow 自带的 GITHUB_TOKEN
         self.token = token or os.getenv("GH_STATE_TOKEN") or os.getenv("GITHUB_TOKEN", "")
         self.branch = branch or os.getenv("STATE_BRANCH", "state")
         self.path = path
+        self.label = label
         self._private: Optional[bool] = None
         self.api = "https://api.github.com"
         self.headers = {
@@ -235,12 +251,12 @@ class RepoBranchCookieStore(CookieStore):
                 timeout=15,
             )
             if resp.status_code == 404:
-                logger.info("状态分支 %s 还没有 cookies.json，本次用环境变量初始化", self.branch)
+                logger.info("状态分支 %s 还没有 %s，按空处理", self.branch, self.path)
                 return {}
             resp.raise_for_status()
             raw = base64.b64decode(resp.json()["content"]).decode("utf-8")
             cookies = json.loads(raw).get("cookies") or {}
-            logger.info("已从 %s 分支载入 %d 个 cookie", self.branch, len(cookies))
+            logger.info("已从 %s 分支载入 %d 个 %s", self.branch, len(cookies), self.label)
             return {str(k): str(v) for k, v in cookies.items()}
         except (requests.RequestException, ValueError, KeyError) as exc:
             logger.warning("从状态分支读取 cookie 失败，忽略：%s", exc)
@@ -283,7 +299,7 @@ class RepoBranchCookieStore(CookieStore):
         try:
             resp = requests.put(self._file_url(), headers=self.headers, json=body, timeout=20)
             if resp.status_code in (200, 201):
-                logger.info("cookie 已提交到 %s 分支（%d 个）", self.branch, len(cookies))
+                logger.info("%s 已提交到 %s 分支（%d 个）", self.label, self.branch, len(cookies))
             else:
                 logger.error("提交到状态分支失败：HTTP %s %s", resp.status_code, resp.text[:150])
         except requests.RequestException as exc:

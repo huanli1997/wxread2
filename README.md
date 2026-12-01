@@ -83,7 +83,17 @@ python scripts/setup_actions_secrets.py
 
 它会自动识别仓库、复用系统凭据管理器里的 token、创建 Gist，并把两条 secret 加密写入。只有 PAT 本身得你手动生成（GitHub 没有创建 PAT 的 API）。
 
-`deploy.yml` 每天跑阅读，`keepalive.yml` 每 6 小时续期一次。
+**定时任务为什么配两条 cron**
+
+`deploy.yml` 有两条槽位：北京时间 `01:07`（主）和 `11:07`（兜底）。
+
+GitHub 的 `schedule` 只是「尽力而为」，不是保证执行——会延迟（实测 40 分钟到 8 小时不等），偶尔还会整次丢弃。一天只有一次机会的话，丢一次当天就没有阅读了。
+
+两条槽位靠脚本内的**去重**避免读两遍：每次成功后往状态文件里记一笔「今天已完成」（Gist 里是 `wxread_state.json`），第二条 cron 启动时看到当天已记录就直接退出，不推送、不重复阅读。
+
+需要强制重跑时设 `SKIP_IF_DONE=0`。
+
+`deploy.yml` 每天两个槽位跑阅读（去重后实际只读一次），`keepalive.yml` 每 6 小时续期一次。
 
 #### 方式二：Docker / 服务器（推荐，最稳）
 
@@ -129,6 +139,8 @@ python main.py                  # 再跑阅读
 | --- | --- | --- |
 | `WXREAD_CURL_BASH` | 无 | 抓包的 curl，**仅首次作为种子**，之后以持久化的 cookie 为准 |
 | `READ_NUM` | `40` | 阅读次数，每次 30 秒。`120` ≈ 60 分钟；`120-160` = 每次随机 60~80 分钟 |
+| `SKIP_IF_DONE` | `1` | 当天已完成则跳过，配合两条 cron 防重复阅读；设 `0` 强制重跑 |
+| `STATE_FILE` | `./data/state.json` | `file` 后端的状态文件；`gist` / `branch` 自动用同位置的独立文件 |
 | `CRON_SCHEDULE` | `0 1 * * *` | 阅读任务 cron |
 | `KEEPALIVE_HOURS` | `6` | 续期间隔，别超过 12 |
 | `COOKIE_STORE` | 自动 | `gist` / `branch` / `file` / `none`；不填时按 `GH_GIST_ID` → Actions 里的 `branch` → `file` 依次判断 |
