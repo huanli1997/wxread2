@@ -2,7 +2,10 @@ name: wxread
 
 concurrency:
   group: ${{ github.workflow }} # 使用工作流名称作为并发组的key
-  cancel-in-progress: true    # 取消任何正在进行的相同并发组的工作流
+  # 排队而不是掐断：一次阅读要跑 80 分钟，若后到的槽位把进行中的那次取消掉，
+  # 已读的 70 分钟作废、状态也没落盘，下一个槽位只会从头再读一遍。
+  # 「不重复读」现在由 main.py 的 state 去重负责，排队后那个会立刻跳过退出。
+  cancel-in-progress: false
 
 on:
   schedule:
