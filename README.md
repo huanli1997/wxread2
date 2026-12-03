@@ -95,6 +95,26 @@ GitHub 的 `schedule` 只是「尽力而为」，不是保证执行——会延�
 
 `deploy.yml` 每天两个槽位跑阅读（去重后实际只读一次），`keepalive.yml` 每 6 小时续期一次。
 
+**但两条槽位仍然不够：GitHub 会丢**
+
+`schedule` 的事件是尽力而为：高峰期延迟（实测 50 分钟 ~ 11 小时），负载够高时**直接丢弃排队中的任务且不重试**。文档原话是 "High load times include the start of every hour" / "some queued jobs may be dropped"。实测下来 `keepalive` 的 12 个窗口只到了 3 个，`wxread` 也会整天空缺。
+
+要真正兜住，需要仓库外面的闹钟主动来敲门：`scripts/watchdog_worker.js` 是一个 Cloudflare Worker，每 15 分钟检查「今天（北京）读过没有」「最近 8 小时续过没有」，缺哪个就 `workflow_dispatch` 补哪个。它只负责触发，防重复仍由脚本内的 state 去重负责。
+
+部署：
+
+1. 生成 fine-grained PAT（不是 classic）：https://github.com/settings/personal-access-tokens/new
+   - Repository access → Only select repositories → 本仓库
+   - Permissions → **Actions: Read and write**（其他全部 No access）
+   - Expiration → 1 年（到期后看门狗会静默失效，记得换）
+2. Cloudflare Dashboard → Workers & Pages → Create → Worker，命名 `wxread2-watchdog`
+3. 把 `scripts/watchdog_worker.js` 整段粘进编辑器 → Deploy
+4. Settings → Variables and Secrets → Add → 类型 **Secret**，名字 `GH_TOKEN`，值填 PAT
+5. Settings → Triggers → Cron Triggers → 加 `*/15 * * * *`
+6. 浏览器打开 worker 的 `workers.dev` 地址，看到 `wxread: 今天已读，跳过` / `keepalive: 8 小时内续过，跳过` 即为连通
+
+想停掉：删掉 Cron Trigger 即可，仓库侧无需改动。
+
 #### 方式二：Docker / 服务器（推荐，最稳）
 
 ```yaml
