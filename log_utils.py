@@ -1,33 +1,43 @@
+"""日志与进度输出。
+
+GitHub Actions / Docker 的 stdout 可能不是 tty：
+- 是 tty 时用 \\r 原地刷新进度行，屏幕干净
+- 不是 tty 时退化成逐行输出（否则日志会糊成一坨）
+"""
 import logging
 import os
 import sys
 
+INTERACTIVE = sys.stdout.isatty()
+
+
+def is_interactive() -> bool:
+    """供调用方决定进度的输出频率：交互式每次都刷，CI 里每 N 次打一行。"""
+    return INTERACTIVE
+
 
 def setup_logging(width=120):
-    """统一的日志/进度输出。
-
-    CI（GitHub Actions）里 stdout 不是 tty，用 \\r 原地刷新会把日志糊成一坨，
-    这种情况退化成逐行输出。
-    """
-    interactive = sys.stdout.isatty()
+    """配置根 logger，返回进度打印函数。"""
     active = False
 
     def clear():
         nonlocal active
-        if not active or not interactive:
+        if not active or not INTERACTIVE:
             return
         print("\r" + " " * width + "\r", end="", flush=True)
         active = False
 
     def refresh_print(message):
         nonlocal active
-        if not interactive:
+        if not INTERACTIVE:
             print(message, flush=True)
             return
         active = True
         print(f"\r{message:<{width}}", end="", flush=True)
 
     class RefreshSafeHandler(logging.Handler):
+        """写日志前先清掉进度行，避免日志被截断在进度文字中间。"""
+
         def emit(self, record):
             clear()
             message = self.format(record)

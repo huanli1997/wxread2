@@ -4,10 +4,10 @@
 
 为什么需要它
 ------------
-deploy.yml 配了两条 cron 槽位（北京时间 01:07 和 11:07），用来兜住
-GitHub 偶尔丢弃定时任务的问题——一天只有一次机会的话，丢一次就少一天。
-但两条 cron 都成功时不能读两遍，所以需要一块跨进程的地方记一笔
-"今天已经读过了"，让第二个槽位看到就退出。
+deploy.yml 配了多个 cron 槽位（每 4 小时一次，故意避开整点），用来兜住
+GitHub 偶尔延迟甚至整次丢弃定时任务的问题——一天只有一次机会的话，
+丢一次就少一天。多槽位都成功时不能读几遍，所以需要一块跨进程的地方记一笔
+"今天已经读过了"，让后面的槽位看到就退出。
 
 存储怎么选
 ----------
@@ -40,7 +40,10 @@ class NoopStateStore:
         return {}
 
     def save(self, state: Dict[str, str]) -> None:
-        logger.warning("运行状态未持久化（backend=none），两条 cron 都会执行，去重不生效")
+        logger.warning("运行状态未持久化（backend=none），多个 cron 槽位都会执行，去重不生效")
+
+    def already_done(self, day: str):
+        return None
 
 
 class _StateStore:
@@ -62,6 +65,19 @@ class _StateStore:
             self.backend.save({str(k): str(v) for k, v in state.items()})
         except Exception as exc:  # 状态写不进去只影响去重，不影响本次阅读
             logger.warning("写入运行状态失败（不影响本次阅读）：%s", exc)
+
+    def already_done(self, day: str):
+        """今天（按北京时间）是否已经读满。是则返回上次的状态，否则 None。
+
+        只认 status=ok：失败的那次不留记录，后面的槽位才有机会补跑。
+        """
+        prev = self.load()
+        if prev.get("date") == day and prev.get("status") == "ok":
+            return prev
+        return None
+
+    def last(self) -> Dict[str, str]:
+        return self.load()
 
 
 def build_state_store(cookie_backend=None) -> object:

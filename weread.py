@@ -141,6 +141,12 @@ class WereadClient:
         只有明确失败时才不落盘，避免覆盖现有凭证。
         """
         before = self.cookie_dict()
+        if not before:
+            logger.error(
+                "cookie 为空，无法续期——请检查 WXREAD_CURL_BASH 是否被正确解析"
+                "（需要包含 -H 'Cookie: ...' 或 -b '...'）"
+            )
+            return False
         old_skey = before.get("wr_skey")
 
         for payload in COOKIE_PAYLOADS:
@@ -207,6 +213,11 @@ class WereadClient:
         try:
             data = resp.json()
         except ValueError:
+            # 401/403 说明是登录态问题，不是网络问题：交给上层走「续期重试」，
+            # 而不是按网络失败退避重试（重试一百次也不会成功）。
+            if resp.status_code in (401, 403):
+                logger.warning("read 返回 HTTP %s（非 JSON），按鉴权失败处理", resp.status_code)
+                return {"errMsg": f"HTTP {resp.status_code}"}, -2013, resp.status_code
             logger.error("read 返回非 JSON，HTTP %s", resp.status_code)
             return None, None, resp.status_code
 

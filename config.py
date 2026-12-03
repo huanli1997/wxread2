@@ -9,6 +9,10 @@ import sys
 默认使用本地值如果不存在从环境变量中获取值
 """
 
+# 抓包 curl 里的 -H / -b，兼容单引号（bash）与双引号（Windows「Copy as cURL」）
+HEADER_RE = re.compile(r"""-H\s+(['"])([^'"]+?):\s*([^'"]*?)\1""")
+COOKIE_B_RE = re.compile(r"""-b\s+(['"])(.*?)\1""")
+
 
 def parse_read_num(raw, default=40):
     """解析阅读次数，支持单值与区间两种写法。
@@ -19,6 +23,8 @@ def parse_read_num(raw, default=40):
 
     每天随机时长是为了避免"每天刚好卡在同一秒下播"这种机器人特征。
     区间在进程启动时定一次，整个运行过程不再变化。
+    非正数一律回退默认值——0 次会让脚本空跑，还会把当天标成「已完成」，
+    后面的 cron 槽位就再也不补了。
     """
     raw = (raw or '').strip()
     if not raw:
@@ -33,13 +39,17 @@ def parse_read_num(raw, default=40):
             return default
         if lo > hi:
             lo, hi = hi, lo
-        # 至少 1 次，避免填成 0 导致脚本空跑
+        # 至少 1 次，避免填成 0 或负数导致脚本空跑
         return random.randint(max(lo, 1), max(hi, 1))
     try:
-        return int(raw)
+        value = int(raw)
     except ValueError:
         print(f'[config] READ_NUM={raw!r} 无法解析，回退为 {default}', file=sys.stderr)
         return default
+    if value <= 0:
+        print(f'[config] READ_NUM={raw!r} 不是正数，回退为 {default}', file=sys.stderr)
+        return default
+    return value
 
 
 # 阅读次数，默认 40 次 / 20 分钟；支持区间写法，如 120-160 表示每天随机 60~80 分钟
@@ -90,6 +100,10 @@ chapter = [
 
 """
 建议保留区域|默认读三体，其它书籍自行测试时间是否增加
+
+这里只提供「一次阅读上报」的骨架字段。b / c / rt / ts / rn / sg / ct
+都会在 main.build_payload 里按当次时间重算，所以看到的是抓包那天的旧值，
+不用手动改（改了也会被覆盖）。
 """
 data = {
     "appId": "wb182564874603h266381671",
@@ -111,36 +125,42 @@ data = {
 
 
 def convert(curl_command):
-    """提取bash接口中的headers与cookies
-    支持 -H 'Cookie: xxx' 和 -b 'xxx' 两种方式的cookie提取
+    """从抓包得到的 curl 命令里提取 headers 与 cookies。
+
+    兼容两种引号（浏览器「Copy as cURL」在 Windows 上是双引号、bash 里是单引号），
+    以及 -H 'Cookie: ...' 与 -b '...' 两种 cookie 写法。
+    解析不到 cookie 时大声告警——静默变成空 cookie 只会在几十秒后
+    以一个看不懂的鉴权错误收场，不如在这里就说清楚。
     """
-    # 提取 headers
     headers_temp = {}
-    for match in re.findall(r"-H '([^:]+): ([^']+)'", curl_command):
-        headers_temp[match[0]] = match[1]
+    for quote, key, value in HEADER_RE.findall(curl_command):
+        headers_temp[key.strip()] = value
 
-    # 提取 cookies
+    cookie_header = next(
+        (v for k, v in headers_temp.items() if k.lower() == 'cookie'), ''
+    )
+    cookie_b = COOKIE_B_RE.search(curl_command)
+    cookie_string = (cookie_b.group(2) if cookie_b else '') or cookie_header
+
     cookies = {}
-    
-    # 从 -H 'Cookie: xxx' 提取
-    cookie_header = next((v for k, v in headers_temp.items() 
-                         if k.lower() == 'cookie'), '')
-    
-    # 从 -b 'xxx' 提取
-    cookie_b = re.search(r"-b '([^']+)'", curl_command)
-    cookie_string = cookie_b.group(1) if cookie_b else cookie_header
-    
-    # 解析 cookie 字符串
-    if cookie_string:
-        for cookie in cookie_string.split('; '):
-            if '=' in cookie:
-                key, value = cookie.split('=', 1)
+    for item in cookie_string.split(';'):
+        item = item.strip()
+        if '=' in item:
+            key, value = item.split('=', 1)
+            if key.strip():
                 cookies[key.strip()] = value.strip()
-    
-    # 移除 headers 中的 Cookie/cookie
-    headers = {k: v for k, v in headers_temp.items() 
-              if k.lower() != 'cookie'}
 
+    if not cookies:
+        print(
+            '[config] 没能从 WXREAD_CURL_BASH 里解析出 cookie。\n'
+            '         请确认粘贴的是完整的 curl 命令，且包含 '
+            "-H 'Cookie: ...' 或 -b '...'。",
+            file=sys.stderr,
+        )
+
+    # Cookie 只该出现在请求头里（由 session 的 cookie jar 负责），
+    # 从 headers 里摘掉，避免发出去两份。
+    headers = {k: v for k, v in headers_temp.items() if k.lower() != 'cookie'}
     return headers, cookies
 
 

@@ -1,4 +1,13 @@
-# main.py 主逻辑：拼接字段、按 30 秒节奏上报阅读时长
+"""每天的阅读任务：续期登录态 → 按 30 秒节奏上报阅读时长 → 记状态 → 推送。
+
+设计要点
+--------
+1. 一天只读一次。deploy.yml 配了多个 cron 槽位互为兜底（GitHub 的 schedule
+   会延迟甚至整次丢弃），靠这里写下的「今天已读」状态让后到的槽位秒退。
+2. 登录态的轮换（新 wr_skey / 新 wr_rt）由 WereadClient 在每次响应后落盘，
+   进程崩了也不丢——这是不掉登录的关键。
+3. 上报节奏 30 秒一次并加抖动；单次 rt 封顶 60 秒，避免间隔异常被判定刷时长。
+"""
 import logging
 import os
 import random
@@ -6,18 +15,26 @@ import time
 
 from config import READ_NUM, PUSH_METHOD, book, chapter, cookies, data, headers
 from cookie_store import build_store
-from log_utils import setup_logging
+from log_utils import is_interactive, setup_logging
 from push import push
 from state_store import build_state_store
 from weread import AUTH_ERROR_CODES, WereadClient, sign_sg
 
 REQUEST_INTERVAL = 30          # 服务端按 30 秒一段计时
 INTERVAL_JITTER = 3            # 固定节奏本身就是机器人特征，加抖动
-SYNCKEY_REPAIR_LIMIT = 3
-SYNCKEY_REPAIR_DELAY = 5
-MAX_AUTH_RETRY = 3             # 鉴权失败最多重试几轮，防止死循环
 MAX_RT = 60                    # 单次上报的时长上限，避免异常间隔被判定为刷时长
-# deploy.yml 有两条 cron 槽位互为兜底，靠这个开关防止同一天读两遍
+
+SYNCKEY_REPAIR_LIMIT = 3       # 连续几次拿不到 synckey 就放弃
+SYNCKEY_REPAIR_DELAY = 5
+MAX_AUTH_RETRY = 3             # 鉴权失败最多续期重试几轮，防止死循环
+AUTH_RETRY_DELAY = 3
+MAX_NET_RETRY = 3              # 网络类失败（超时 / 5xx）的容忍次数，超过才终止
+NET_RETRY_DELAY = 3
+
+# CI 里 stdout 不是 tty，逐行刷 150+ 行进度没意义，每 10 次打一行就够
+PROGRESS_EVERY = 1 if is_interactive() else 10
+
+# deploy.yml 有多个 cron 槽位互为兜底，靠这个开关防止同一天读多遍
 SKIP_IF_DONE = (os.getenv("SKIP_IF_DONE") or "1").strip().lower() not in ("0", "false", "no")
 
 refresh_print = setup_logging()
@@ -37,7 +54,7 @@ def beijing_date() -> str:
 
 
 def build_payload(base: dict, last_time: int) -> dict:
-    """按当前时间生成一次上报体（s 由客户端计算）。"""
+    """按当前时间生成一次上报体（s / sg 由客户端计算）。"""
     now = int(time.time())
     payload = dict(base)
     payload.pop("s", None)
@@ -52,30 +69,42 @@ def build_payload(base: dict, last_time: int) -> dict:
 
 
 def fatal(message: str) -> None:
+    """记错误 + 尽力告警 + 以非 0 退出。推送失败不能盖掉真正的原因。"""
     logger.error(message)
-    push(message, PUSH_METHOD, is_success=False)
+    try:
+        push(message, PUSH_METHOD, is_success=False)
+    except Exception as exc:  # noqa: BLE001 推送是附属动作，任何异常都不该影响退出
+        logger.warning("告警推送失败（不影响退出码）：%s", exc)
     raise RuntimeError(message)
 
 
 def main() -> int:
     cookie_backend = build_store()
     state = build_state_store(cookie_backend)
-    today = beijing_date()
+    started_on = beijing_date()      # 日期按「开始」算，跨零点跑完不会记到第二天
+    started_at = beijing_now()
 
-    # 第一条 cron 丢了还有第二条，但两条都跑成时会读两遍。
+    # 多个槽位互为兜底，但都跑成时会读多遍。
     # 所以进正文之前先看状态：今天已经完成过就直接退出（不推送，避免重复打扰）。
     if SKIP_IF_DONE:
-        prev = state.load()
-        if prev.get("date") == today and prev.get("status") == "ok":
+        prev = state.already_done(started_on)
+        if prev:
             logger.info(
-                "今天（%s）已经读过 %s 分钟，本次跳过。"
+                "今天（%s）已经读过 %s 分钟（完成于 %s），本次跳过。"
                 "（如确需重跑，设 SKIP_IF_DONE=0）",
-                today,
+                started_on,
                 prev.get("minutes", "?"),
+                prev.get("finished_at", "?"),
             )
             return 0
-        if prev.get("date"):
-            logger.info("运行状态：上次完成于 %s，今天（%s）还没读过", prev["date"], today)
+        last = state.last()
+        if last.get("date"):
+            logger.info(
+                "运行状态：上次完成于 %s（%s 分钟），今天（%s）还没读过",
+                last.get("date"),
+                last.get("minutes", "?"),
+                started_on,
+            )
 
     client = WereadClient(headers=headers, cookies=cookies, store=cookie_backend)
 
@@ -92,21 +121,39 @@ def main() -> int:
         logger.warning("启动续期未成功，尝试直接用现有 cookie 阅读")
 
     logger.info("本次计划阅读 %d 次（约 %.1f 分钟）。", READ_NUM, READ_NUM * 0.5)
+
     index = 1
+    read_seconds = 0
     last_time = int(time.time()) - REQUEST_INTERVAL
     sync_attempts = 0
     auth_attempts = 0
+    net_attempts = 0
 
     while index <= READ_NUM:
         payload = build_payload(data, last_time)
-        refresh_print(
-            f"阅读进度: 第 {index}/{READ_NUM} 次，已完成 {(index - 1) * 0.5:.1f} 分钟"
-        )
+        if index == 1 or index % PROGRESS_EVERY == 0 or index == READ_NUM:
+            refresh_print(
+                f"阅读进度: 第 {index}/{READ_NUM} 次，已完成 {read_seconds / 60:.1f} 分钟"
+            )
 
         res, err_code, status = client.read(payload)
 
         if res is None:
-            fatal(f"read 请求失败（HTTP {status}），终止运行。")
+            # 网络抖动（超时 / 5xx）不该毁掉一整天：退避后重试同一段
+            net_attempts += 1
+            if net_attempts > MAX_NET_RETRY:
+                fatal(f"read 连续 {MAX_NET_RETRY} 次网络失败（HTTP {status}），终止运行。")
+            logger.warning(
+                "read 网络失败（HTTP %s），%d 秒后重试（%d/%d）",
+                status,
+                NET_RETRY_DELAY * net_attempts,
+                net_attempts,
+                MAX_NET_RETRY,
+            )
+            time.sleep(NET_RETRY_DELAY * net_attempts)
+            last_time = int(time.time())
+            continue
+        net_attempts = 0
 
         if res.get("succ"):
             # 成功：服务端会回 synckey，没有 synckey 说明这次没被计入
@@ -114,54 +161,58 @@ def main() -> int:
                 sync_attempts = 0
                 auth_attempts = 0
                 last_time = payload["ct"]
+                read_seconds += payload["rt"]
                 index += 1
+                if index <= READ_NUM:  # 最后一次不必再等 30 秒
+                    time.sleep(REQUEST_INTERVAL + random.uniform(0, INTERVAL_JITTER))
             else:
                 sync_attempts += 1
                 if sync_attempts > SYNCKEY_REPAIR_LIMIT:
                     fatal(f"连续 {SYNCKEY_REPAIR_LIMIT} 次未恢复 synckey，终止运行。")
-                logger.warning("未拿到 synckey，尝试修复（%d/%d）", sync_attempts, SYNCKEY_REPAIR_LIMIT)
+                logger.warning(
+                    "未拿到 synckey，尝试修复（%d/%d）", sync_attempts, SYNCKEY_REPAIR_LIMIT
+                )
                 client.fix_synckey(book_id="3300060341")
                 time.sleep(SYNCKEY_REPAIR_DELAY)
-                continue
-        else:
-            logger.warning(
-                "read 返回异常：HTTP %s，errCode=%s，errMsg=%s",
-                status,
-                err_code,
-                res.get("errMsg"),
-            )
-            if err_code in AUTH_ERROR_CODES:
-                logger.warning("命中鉴权错误码 %s，先续期再重试", err_code)
-            else:
-                logger.warning("未识别为鉴权错误，仍尝试续期一次")
-
-            auth_attempts += 1
-            if auth_attempts > MAX_AUTH_RETRY:
-                fatal(
-                    f"续期 {MAX_AUTH_RETRY} 次仍无法恢复登录态（errCode={err_code}），"
-                    "请重新抓包更新 WXREAD_CURL_BASH。"
-                )
-            if not client.renew():
-                fatal("续期失败，登录态已失效，请重新抓包更新 WXREAD_CURL_BASH。")
-            # 失败那一段不追认，从当前时间重新计时
-            last_time = int(time.time())
             continue
 
-        time.sleep(REQUEST_INTERVAL + random.uniform(0, INTERVAL_JITTER))
+        logger.warning(
+            "read 返回异常：HTTP %s，errCode=%s，errMsg=%s",
+            status,
+            err_code,
+            res.get("errMsg"),
+        )
+        if err_code in AUTH_ERROR_CODES:
+            logger.warning("命中鉴权错误码 %s，先续期再重试", err_code)
+        else:
+            logger.warning("未识别为鉴权错误，仍尝试续期一次")
 
-    minutes = (index - 1) * 0.5
-    stamp = beijing_now()
-    logger.info("阅读脚本已完成，共 %s 分钟。", minutes)
+        auth_attempts += 1
+        if auth_attempts > MAX_AUTH_RETRY:
+            fatal(
+                f"续期 {MAX_AUTH_RETRY} 次仍无法恢复登录态（errCode={err_code}），"
+                "请重新抓包更新 WXREAD_CURL_BASH。"
+            )
+        time.sleep(AUTH_RETRY_DELAY)
+        if not client.renew():
+            fatal("续期失败，登录态已失效，请重新抓包更新 WXREAD_CURL_BASH。")
+        # 失败那一段不追认，从当前时间重新计时
+        last_time = int(time.time())
 
-    # 先记「今天已完成」再推送：推送失败不该导致第二条 cron 又补读一遍。
-    # 用完成时刻的日期，跨零点结束时算到新的一天。
+    minutes = round(read_seconds / 60, 1)
+    finished_at = beijing_now()
+    logger.info("阅读脚本已完成，共 %.1f 分钟（%d 次上报）。", minutes, index - 1)
+
+    # 先记「今天已完成」再推送：推送失败不该导致后面的槽位又补读一遍。
+    # 日期用开始时刻的，深夜跑完跨过零点也不会把明天的名额占掉。
     state.save(
         {
-            "date": beijing_date(),
+            "date": started_on,
             "status": "ok",
-            "minutes": str(minutes),
+            "minutes": f"{minutes:.1f}",
             "read_num": str(index - 1),
-            "finished_at": stamp,
+            "started_at": started_at,
+            "finished_at": finished_at,
         }
     )
 
@@ -170,7 +221,8 @@ def main() -> int:
             f"**微信读书自动阅读完成**\n\n"
             f"- 阅读时长：{minutes} 分钟\n"
             f"- 上报次数：{index - 1} 次\n"
-            f"- 完成时间：{stamp}（北京时间）"
+            f"- 开始时间：{started_at}（北京时间）\n"
+            f"- 完成时间：{finished_at}（北京时间）"
         )
         push(message, PUSH_METHOD, is_success=True)
     else:
