@@ -2,11 +2,13 @@
 
 设计要点
 --------
-1. 一天只读一次。deploy.yml 配了多个 cron 槽位互为兜底（GitHub 的 schedule
-   会延迟甚至整次丢弃），靠这里写下的「今天已读」状态让后到的槽位秒退。
+1. 一天只读一次。触发来自仓库外的定时器（cron-job.org，每天 3 次），
+   靠这里写下的「今天已读」状态让当天后两次秒退。
 2. 登录态的轮换（新 wr_skey / 新 wr_rt）由 WereadClient 在每次响应后落盘，
    进程崩了也不丢——这是不掉登录的关键。
-3. 上报节奏 30 秒一次并加抖动；单次 rt 封顶 60 秒，避免间隔异常被判定刷时长。
+3. 「今天已读」的那两次不是纯退出，会顺手续一次期，所以 wr_rt 大约每 8 小时
+   滑动一次，不再需要单独的保活任务。
+4. 上报节奏 30 秒一次并加抖动；单次 rt 封顶 60 秒，避免间隔异常被判定刷时长。
 """
 import logging
 import os
@@ -34,7 +36,7 @@ NET_RETRY_DELAY = 3
 # CI 里 stdout 不是 tty，逐行刷 150+ 行进度没意义，每 10 次打一行就够
 PROGRESS_EVERY = 1 if is_interactive() else 10
 
-# deploy.yml 有多个 cron 槽位互为兜底，靠这个开关防止同一天读多遍
+# 外部定时器每天触发 3 次，靠这个开关防止同一天读多遍
 SKIP_IF_DONE = (os.getenv("SKIP_IF_DONE") or "1").strip().lower() not in ("0", "false", "no")
 
 refresh_print = setup_logging()
@@ -78,14 +80,37 @@ def fatal(message: str) -> None:
     raise RuntimeError(message)
 
 
+def keep_warm(client) -> None:
+    """今天已经读过的那次不阅读，但顺手续一次期。
+
+    外部定时器每天固定触发 3 次，其中 2 次会走到「今天就跳过」这条路。在这里
+    续期，wr_rt 就大约每 8 小时滑动一次，不需要再单独维护一个保活任务。
+    失败只记日志：登录态真失效时，下一次正式阅读会报警，不必在这里重复打扰。
+    """
+    try:
+        if client.renew():
+            logger.info("顺带续期完成（本次不阅读）")
+        else:
+            logger.warning("顺带续期未成功，等下一次正式阅读再处理")
+    except Exception as exc:  # noqa: BLE001 续期是附属动作，不该改变退出码
+        logger.warning("顺带续期异常（不影响退出码）：%s", exc)
+
+
 def main() -> int:
     cookie_backend = build_store()
     state = build_state_store(cookie_backend)
     started_on = beijing_date()      # 日期按「开始」算，跨零点跑完不会记到第二天
     started_at = beijing_now()
 
-    # 多个槽位互为兜底，但都跑成时会读多遍。
-    # 所以进正文之前先看状态：今天已经完成过就直接退出（不推送，避免重复打扰）。
+    client = WereadClient(headers=headers, cookies=cookies, store=cookie_backend)
+
+    if not client.has("wr_rt"):
+        logger.warning(
+            "cookie 里没有 wr_rt，长期续期会失效。请重新抓包并确认包含 wr_rt / wr_fp。"
+        )
+
+    # 一天只读一次。外部定时器一天点 3 次，后两次进来看到「今天已读」就退出，
+    # 退出前顺手把登录态续上（见 keep_warm），这也是保活任务被去掉的原因。
     if SKIP_IF_DONE:
         prev = state.already_done(started_on)
         if prev:
@@ -96,6 +121,7 @@ def main() -> int:
                 prev.get("minutes", "?"),
                 prev.get("finished_at", "?"),
             )
+            keep_warm(client)
             return 0
         last = state.last()
         if last.get("date"):
@@ -105,13 +131,6 @@ def main() -> int:
                 last.get("minutes", "?"),
                 started_on,
             )
-
-    client = WereadClient(headers=headers, cookies=cookies, store=cookie_backend)
-
-    if not client.has("wr_rt"):
-        logger.warning(
-            "cookie 里没有 wr_rt，长期续期会失效。请重新抓包并确认包含 wr_rt / wr_fp。"
-        )
 
     # 启动先续期一次：wr_skey 只有约 2 小时有效，抓包那份基本必然已过期。
     # 续期失败不代表会话已死，继续用现有 cookie 试一次阅读再判断。
@@ -203,7 +222,7 @@ def main() -> int:
     finished_at = beijing_now()
     logger.info("阅读脚本已完成，共 %.1f 分钟（%d 次上报）。", minutes, index - 1)
 
-    # 先记「今天已完成」再推送：推送失败不该导致后面的槽位又补读一遍。
+    # 先记「今天已完成」再推送：推送失败不该导致当天后面的触发又补读一遍。
     # 日期用开始时刻的，深夜跑完跨过零点也不会把明天的名额占掉。
     state.save(
         {

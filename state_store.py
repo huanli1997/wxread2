@@ -4,10 +4,12 @@
 
 为什么需要它
 ------------
-deploy.yml 配了多个 cron 槽位（每 4 小时一次，故意避开整点），用来兜住
-GitHub 偶尔延迟甚至整次丢弃定时任务的问题——一天只有一次机会的话，
-丢一次就少一天。多槽位都成功时不能读几遍，所以需要一块跨进程的地方记一笔
-"今天已经读过了"，让后面的槽位看到就退出。
+触发来自仓库外的定时器（cron-job.org，北京时间每天 01:37 / 09:37 / 17:37）。
+它的角色只是「确保有人叫醒任务」，并不判断今天读没读，所以同一天会被叫醒 3 次。
+多叫几次不能读几遍，因此需要一块跨进程的地方记一笔"今天已经读过了"，
+让当天后两次看到就退出（退出前顺手续期，见 main.py 的 keep_warm）。
+
+仓库里还留着两条 schedule 当外部定时器失灵时的兜底，同样靠这块状态去重。
 
 存储怎么选
 ----------
@@ -40,7 +42,7 @@ class NoopStateStore:
         return {}
 
     def save(self, state: Dict[str, str]) -> None:
-        logger.warning("运行状态未持久化（backend=none），多个 cron 槽位都会执行，去重不生效")
+        logger.warning("运行状态未持久化（backend=none），每次触发都会执行，去重不生效")
 
     def already_done(self, day: str):
         return None
@@ -69,7 +71,7 @@ class _StateStore:
     def already_done(self, day: str):
         """今天（按北京时间）是否已经读满。是则返回上次的状态，否则 None。
 
-        只认 status=ok：失败的那次不留记录，后面的槽位才有机会补跑。
+        只认 status=ok：失败的那次不留记录，当天后面的触发才有机会补跑。
         """
         prev = self.load()
         if prev.get("date") == day and prev.get("status") == "ok":

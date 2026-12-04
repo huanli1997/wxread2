@@ -25,12 +25,11 @@ v1 把抓包得到的 cookie 当成一份静态配置：每次运行调 `web/log
 
 ## v2 改了什么
 
-1. **续期结果落盘**：用 `requests.Session` 承载 cookie，响应里的 `Set-Cookie` 自动合并，一有变化立刻持久化（`cookie_store.py`）。存储后端支持本地文件、仓库分支、Gist 三种。
-2. **独立保活任务**：`keepalive.py` 只续期不阅读，每 6 小时一次，把 `wr_rt` 的滑动窗口续上。
+2. **续期结果落盘**：用 `requests.Session` 承载 cookie，响应里的 `Set-Cookie` 自动合并，一有变化立刻持久化（`cookie_store.py`）。存储后端支持本地文件、仓库分支、Gist 三种。
 3. **只在成功时写盘**：续期响应未明确 `succ=1` 时不覆盖现有凭证，避免把一套坏 cookie 存进去。
 4. **有界重试**：鉴权失败最多续期 3 轮；网络抖动单独退避重试 3 次；`rt` 封顶 60 秒。
 5. **请求节奏加抖动**：固定 30 秒整的间隔本身就是机器人特征。
-6. **多 cron 槽位 + 脚本内去重**：GitHub 会丢定时任务，多给几次机会，同时保证一天只读一次（见下文）。
+6. **触发交给仓库外的定时器 + 脚本内去重**：GitHub 自己的 `schedule` 实测不可靠，改由 cron-job.org 每天点 3 次，脚本保证一天只读一次，且「已读」的那两次会顺手续期（见「触发」一节）。
 7. 修了 v1 的 Dockerfile：缺 `APScheduler` 却 `CMD scheduler.py`，容器根本起不来。
 
 ## 快速开始
@@ -70,6 +69,7 @@ runner 每次都是干净环境，磁盘留不住东西，所以登录态必须�
 
 5. 想推送就在 Secrets 里加 `PUSH_METHOD` 和对应的 token（见「环境变量」）。
 6. 在 **Settings → Variables** 里加 `READ_NUM`，例如 `120-160`（每天随机 60~80 分钟）。
+7. **配外部定时器**。这一步不是可选的——GitHub 自己的 `schedule` 在这个仓库上实测会延迟几小时甚至整天不跑，详见下面「触发」一节。最少要建一条每天 3 次的 cron-job.org 任务。
 
 也可以手动跑一次验证：Actions → `wxread` → Run workflow。
 
@@ -111,31 +111,69 @@ python keepalive.py             # 先验证续期是否正常
 python main.py                  # 再跑阅读
 ```
 
-## 定时任务为什么配了 6 个槽位
+## 触发：为什么用仓库外的定时器
 
-`deploy.yml` 里是一条表达式、六个时间点（北京时间 `01:37 / 05:37 / 09:37 / 13:37 / 17:37 / 21:37`）。
-
-原因是 GitHub 的 `schedule` 只是「尽力而为」，官方文档原话：
+**GitHub 自己的 `schedule` 在这个仓库上已经不能用。** 官方文档说得很清楚：
 
 > The `schedule` event can be delayed during periods of high loads of GitHub Actions workflow runs.
 > High load times include the start of every hour.
 > If the load is sufficiently high enough, some queued jobs may be dropped.
 
-实测数据（2026-12 前后连续几天）：
+实测（2026-12）：
 
-| 工作流 | 应到窗口 | 实到 | 延迟范围 |
+| 阶段 | 应到窗口 | 实到 | 延迟 |
 | --- | --- | --- | --- |
-| `wxread`（当时 2 槽位） | 6 | 3 | 4 小时 34 分 ~ 11 小时 18 分 |
-| `keepalive`（当时 4 槽位/天） | 12 | 3 | 50 ~ 116 分钟 |
+| 2 槽位阶段 | 6 | 3 | 4 小时 34 分 ~ 11 小时 18 分 |
+| 4 槽位/天阶段 | 12 | 3 | 50 ~ 116 分钟 |
+| **6 槽位阶段** | 7 | **0** | — |
 
-也就是说：**只配一两个槽位，必然有整天空缺的日子**。多槽位相当于多几次抽奖机会，成本只是几次几十秒的空转。
+最后一行是关键：加密度、错开整点、拆成多条表达式，全都试过，12-03 15:03 之后连续 24 小时一个窗口都没投递。而同期 `workflow_dispatch`（外部点按钮）**4 次全部成功、秒级响应**。
 
-两个细节：
+所以结论不是「cron 写得好不好」，而是「谁来计时」。计时交给仓库外。
 
-- **分钟数取 `:37` / `:43`，避开整点**。文档明确建议 "schedule your workflow to run at a different time of the hour"，`:07`、`:13` 这种紧贴整点的位置最容易进延迟队列甚至被丢。
-- **多槽位不会读多遍**。每次成功都会在状态文件里写 `date / status=ok`，后面到场的槽位读到就退出（20 秒内），不推送也不重复上报。
+### 做法：cron-job.org 每天点 3 次
 
-想强制重跑某天：设 `SKIP_IF_DONE=0`。
+[cron-job.org](https://cron-job.org) 免费、不限任务数、最小间隔 1 分钟。它只做一件事：到点发一个 HTTP 请求把 Actions 的「运行」按钮点一下，不执行任何逻辑。
+
+新建一个任务，填：
+
+```
+URL      https://api.github.com/repos/<owner>/<repo>/actions/workflows/deploy.yml/dispatches
+Method   POST
+Body     {"ref":"main"}
+
+Headers  Authorization: Bearer github_pat_xxx
+         Accept: application/vnd.github+json
+         Content-Type: application/json
+
+时区     Asia/Shanghai      ← 默认是 UTC，必须改，否则会差 8 小时
+排程     37 1,9,17 * * *    ← 北京时间每天 01:37 / 09:37 / 17:37
+```
+
+token 用 **fine-grained PAT**，只勾这一个仓库、只给 `Actions: Read and write`。泄露后别人最多能触发/查看工作流，改不了代码、碰不到 Gist 里的登录态。
+
+也可以用 API 建（等价于上面的表单）：
+
+```bash
+curl -X PUT https://api.cron-job.org/jobs \
+  -H "Authorization: Bearer <cron-job.org 的 API key，在 console 的 Settings 里>" \
+  -H "Content-Type: application/json" \
+  -d '{"job":{"title":"wxread2 阅读触发","url":"https://api.github.com/repos/<owner>/<repo>/actions/workflows/deploy.yml/dispatches","enabled":true,"saveResponses":true,"requestMethod":1,"requestTimeout":30,"schedule":{"timezone":"Asia/Shanghai","expiresAt":0,"hours":[1,9,17],"minutes":[37],"mdays":[-1],"months":[-1],"wdays":[-1]},"extendedData":{"headers":{"Authorization":"Bearer github_pat_xxx","Accept":"application/vnd.github+json","Content-Type":"application/json"},"body":"{\"ref\":\"main\"}"}}}'
+```
+
+**判断它是否成功**：执行历史里出现 `HTTP 204` 就是成功。204 = 已受理。
+
+### 三条配套的约定
+
+- **仓库里还留了 2 条 cron**（北京 05:37 / 13:37），刻意错开外部触发的三个时间点，用来兜「cron-job.org 一整天都没通」的情况。它们基本不投递，留着不碍事。
+- **一天只会读一次**。每次成功都会在状态文件写 `date / status=ok`，当天后两次进来读到就退出。想强制重跑：设 `SKIP_IF_DONE=0`。
+- **「已读」的那两次会顺手续期**（`main.py` 的 `keep_warm`）。三次触发均匀分布，等于 `wr_rt` 每 8 小时滑动一次，所以**不再需要单独的保活 workflow**——`.github/workflows/keepalive.yml` 已删除，`keepalive.py` 仅保留给 Docker 模式的 `scheduler.py` 使用。
+
+### 唯一需要人管的事
+
+PAT 有效期最长 1 年，到期后 GitHub 返回 401，cron-job.org 开始记失败，**连续 25 次自动停用任务**并给你发邮件。收到那封邮件就是该换 token 了。
+
+这是整条链上唯一在仓库外面、平时看不见的环节——所以失败通知一定要开着。
 
 ## 环境变量
 
@@ -146,7 +184,7 @@ python main.py                  # 再跑阅读
 | `SKIP_IF_DONE` | `1` | 当天已完成则跳过；设 `0` 强制重跑 |
 | `STATE_FILE` | `./data/state.json` | `file` 后端的状态文件；`gist` / `branch` 自动用同位置的独立文件 |
 | `CRON_SCHEDULE` | `0 1 * * *` | 阅读任务 cron（仅容器方式） |
-| `KEEPALIVE_HOURS` | `6` | 续期间隔，别超过 12 |
+| `KEEPALIVE_HOURS` | `6` | 保活间隔（仅容器方式；Actions 模式靠「已读时顺带续期」，不需要它） |
 | `COOKIE_STORE` | 自动 | `gist` / `branch` / `file` / `none`；不填时按 `GH_GIST_ID` → Actions 里的 `branch` → `file` 依次判断 |
 | `COOKIE_FILE` | `./data/cookies.json` | `file` 后端的落盘路径 |
 | `STATE_BRANCH` | `state` | `branch` 后端用的分支名 |
@@ -210,7 +248,7 @@ main.py          阅读主流程（续期 → 上报 → 记状态 → 推送）
 weread.py        微信读书客户端：签名、上报、续期
 cookie_store.py  登录态持久化（file / gist / branch）
 state_store.py   「今天是否已读」的跨进程存储，复用上面的后端
-keepalive.py     只做续期的保活任务
+keepalive.py     只做续期的保活任务（仅容器模式用，Actions 模式靠跳过时顺带续期）
 scheduler.py     容器内的调度器
 push.py          推送渠道
 config.py        配置与 curl 解析

@@ -235,10 +235,12 @@ def main() -> int:
 
     print(
         "\n下一步：\n"
-        "  1. 打开 Actions 页面，手动跑一次 wxread-keepalive\n"
-        f"     https://github.com/{repo}/actions/workflows/keepalive.yml\n"
+        "  1. 打开 Actions 页面，手动跑一次 wxread\n"
+        f"     https://github.com/{repo}/actions/workflows/deploy.yml\n"
         "  2. 跑完回 Gist 看内容，应从 {\"cookies\": {}} 变成带 wr_skey / wr_rt 的 json\n"
         "  3. 别忘了补 WXREAD_CURL_BASH 这个 secret（抓包的 curl）\n"
+        "  4. 最后配 cron-job.org 这个外部定时器——GitHub 自己的 schedule 不可靠，\n"
+        "     只靠它会出现整天空缺，详见 README 的「触发」一节\n"
     )
     return 0
 
