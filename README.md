@@ -29,7 +29,7 @@ v1 把抓包得到的 cookie 当成一份静态配置：每次运行调 `web/log
 3. **只在成功时写盘**：续期响应未明确 `succ=1` 时不覆盖现有凭证，避免把一套坏 cookie 存进去。
 4. **有界重试**：鉴权失败最多续期 3 轮；网络抖动单独退避重试 3 次；`rt` 封顶 60 秒。
 5. **请求节奏加抖动**：固定 30 秒整的间隔本身就是机器人特征。
-6. **触发交给仓库外的定时器 + 脚本内去重**：GitHub 自己的 `schedule` 实测不可靠，改由 cron-job.org 每天点 3 次，脚本保证一天只读一次，且「已读」的那两次会顺手续期（见「触发」一节）。
+6. **触发交给仓库外的定时器 + 脚本内去重**：GitHub 自己的 `schedule` 实测不可靠，改由 cron-job.org 每天点 2 次，脚本保证一天只读一次，且「已读」的那次会顺手续期（见「触发」一节）。
 7. 修了 v1 的 Dockerfile：缺 `APScheduler` 却 `CMD scheduler.py`，容器根本起不来。
 
 ## 快速开始
@@ -69,7 +69,7 @@ runner 每次都是干净环境，磁盘留不住东西，所以登录态必须�
 
 5. 想推送就在 Secrets 里加 `PUSH_METHOD` 和对应的 token（见「环境变量」）。
 6. 在 **Settings → Variables** 里加 `READ_NUM`，例如 `120-160`（每天随机 60~80 分钟）。
-7. **配外部定时器**。这一步不是可选的——GitHub 自己的 `schedule` 在这个仓库上实测会延迟几小时甚至整天不跑，详见下面「触发」一节。最少要建一条每天 3 次的 cron-job.org 任务。
+7. **配外部定时器**。这一步不是可选的——GitHub 自己的 `schedule` 在这个仓库上实测会延迟几小时甚至整天不跑，详见下面「触发」一节。最少要建一条每天 2 次的 cron-job.org 任务。
 
 也可以手动跑一次验证：Actions → `wxread` → Run workflow。
 
@@ -131,7 +131,7 @@ python main.py                  # 再跑阅读
 
 所以结论不是「cron 写得好不好」，而是「谁来计时」。计时交给仓库外。
 
-### 做法：cron-job.org 每天点 3 次
+### 做法：cron-job.org 每天点 2 次
 
 [cron-job.org](https://cron-job.org) 免费、不限任务数、最小间隔 1 分钟。它只做一件事：到点发一个 HTTP 请求把 Actions 的「运行」按钮点一下，不执行任何逻辑。
 
@@ -147,7 +147,7 @@ Headers  Authorization: Bearer github_pat_xxx
          Content-Type: application/json
 
 时区     Asia/Shanghai      ← 默认是 UTC，必须改，否则会差 8 小时
-排程     37 1,9,17 * * *    ← 北京时间每天 01:37 / 09:37 / 17:37
+排程     37 1,17 * * *    ← 北京时间每天 01:37 / 17:37
 ```
 
 token 用 **fine-grained PAT**，只勾这一个仓库、只给 `Actions: Read and write`。泄露后别人最多能触发/查看工作流，改不了代码、碰不到 Gist 里的登录态。
@@ -158,16 +158,17 @@ token 用 **fine-grained PAT**，只勾这一个仓库、只给 `Actions: Read a
 curl -X PUT https://api.cron-job.org/jobs \
   -H "Authorization: Bearer <cron-job.org 的 API key，在 console 的 Settings 里>" \
   -H "Content-Type: application/json" \
-  -d '{"job":{"title":"wxread2 阅读触发","url":"https://api.github.com/repos/<owner>/<repo>/actions/workflows/deploy.yml/dispatches","enabled":true,"saveResponses":true,"requestMethod":1,"requestTimeout":30,"schedule":{"timezone":"Asia/Shanghai","expiresAt":0,"hours":[1,9,17],"minutes":[37],"mdays":[-1],"months":[-1],"wdays":[-1]},"extendedData":{"headers":{"Authorization":"Bearer github_pat_xxx","Accept":"application/vnd.github+json","Content-Type":"application/json"},"body":"{\"ref\":\"main\"}"}}}'
+  -d '{"job":{"title":"wxread2 阅读触发","url":"https://api.github.com/repos/<owner>/<repo>/actions/workflows/deploy.yml/dispatches","enabled":true,"saveResponses":true,"requestMethod":1,"requestTimeout":30,"schedule":{"timezone":"Asia/Shanghai","expiresAt":0,"hours":[1,17],"minutes":[37],"mdays":[-1],"months":[-1],"wdays":[-1]},"extendedData":{"headers":{"Authorization":"Bearer github_pat_xxx","Accept":"application/vnd.github+json","Content-Type":"application/json"},"body":"{\"ref\":\"main\"}"}}}'
 ```
 
 **判断它是否成功**：执行历史里出现 `HTTP 204` 就是成功。204 = 已受理。
 
-### 三条配套的约定
+### 几条配套的约定
 
 - **仓库里还留了 1 条 cron 兜底**（`37 21 * * *`，北京 05:37），用来兜「cron-job.org 一整天都没通」的情况。实测 GitHub 的延迟稳定在 +5 小时左右，所以它真正落地大约是上午 10:40，即使外部触发全挂，当天的阅读时间点也还算正常。原来还有一条北京 13:37 的，同类延迟会拖到 22:40，收益不够，已删。
-- **一天只会读一次**。每次成功都会在状态文件写 `date / status=ok`，当天后两次进来读到就退出。想强制重跑：设 `SKIP_IF_DONE=0`。
-- **「已读」的那两次会顺手续期**（`main.py` 的 `keep_warm`）。三次触发均匀分布，等于 `wr_rt` 每 8 小时滑动一次，所以**不再需要单独的保活 workflow**——`.github/workflows/keepalive.yml` 已删除，`keepalive.py` 仅保留给 Docker 模式的 `scheduler.py` 使用。
+- **一天总共 3 次触发**：01:37 和 17:37 由 cron-job.org 打，05:37 那条仓库 cron 兜底（实测约 10:40 落地）。
+- **一天只会读一次**。每次成功都会在状态文件写 `date / status=ok`，当天另外两次进来读到就退出。想强制重跑：设 `SKIP_IF_DONE=0`。
+- **「已读」的那次会顺手续期**（`main.py` 的 `keep_warm`）。正常情况下 `wr_rt` 一天刷新 2~3 次（01:37 真读时、17:37，以及兜底那条投递时），最坏情况是只剩 01:37 与 17:37 两次、间隔 16 小时——对 `wr_rt` 的滑动窗口仍然够用。所以**不再需要单独的保活 workflow**——`.github/workflows/keepalive.yml` 已删除，`keepalive.py` 仅保留给 Docker 模式的 `scheduler.py` 使用。
 
 ### 唯一需要人管的事
 
